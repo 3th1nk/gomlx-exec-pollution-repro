@@ -252,3 +252,44 @@ rounds of the same Executable disagree at up to full scale.
 Happy to test patches (in particular: conv forward with
 `AcquireSMEWithLimit(1, 1)`/spin, to confirm the hypothesis) or provide more
 traces.
+
+## Second symptom observed: matmul-large crash (2026-12-13)
+
+Running the same PP-OCRv6 det pipeline (83 convolutions, `GOEXPERIMENT=simd`,
+darwin/arm64, compute v0.1.41) as a CLI process, an **intermittent panic**
+hits at ~1/6 pages. Unlike the wrong-values symptom above, this one **crashes
+the process**, and the stack lands in the **matmul large kernel** (the path
+that 1×1 convolutions expand into), not conv:
+
+```text
+panic: runtime error: slice bounds out of range [:128] with capacity 0
+
+goroutine 41 [running]:
+.../gobackend/dot/matmul/neon.neonLargeMatrixSliceFloat32(...)
+    compute@v0.1.41/internal/gobackend/dot/matmul/neon/large.go:1722
+.../gobackend/dot/matmul/neon.neonLargeParallelWithParamsFloat32.func3()
+    .../large.go:842
+.../scheduler.(*Scheduler).fanOut.func5() / workerLoop
+    .../scheduler/scheduler.go:621 / 198
+```
+
+The faulting line slices a per-worker tile buffer
+(`accumBuffer[:accumPanelStride]` / `packedOutput[:accumPanelStride]`) with
+**capacity 0** — the buffer is unallocated (or already reset) by the time a
+scheduler worker reaches it. The same function calls
+`neonPackLHSSME(..., useSME)` a few lines above.
+
+Isolation (single page looped, same binary):
+
+| Configuration | Result |
+|---|---|
+| darwin/arm64, compute v0.1.41, concurrent load | panic ~1/6 runs |
+| darwin/arm64, `GOMLX_GO_SIMD_SME=false` | **15/15 clean** |
+| darwin/arm64, compute **v0.1.25** | **20/20 clean** |
+| **linux/amd64** (E5-2680 v4, `GOAMD64=v3`, AVX2 asm) | **20/20 clean** |
+
+Same regression window (v0.1.26 / PR #63), same SME gating, different
+symptom (crash vs wrong values) and different code path (matmul-large tile
+buffers vs conv SME streaming). No standalone native repro for the crash
+yet — observed through the real pipeline; a small matmul-only reproducer is
+follow-up work. Filed as a comment on gomlx/compute#108.
